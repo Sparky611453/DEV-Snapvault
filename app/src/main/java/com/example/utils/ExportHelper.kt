@@ -54,7 +54,9 @@ object ExportHelper {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
 
-            context.startActivity(Intent.createChooser(shareIntent, "Export excel sheet via:"))
+            val exportIntent = Intent.createChooser(shareIntent, "Export excel sheet via:")
+            exportIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(exportIntent)
         } catch (e: Exception) {
             e.printStackTrace()
         }

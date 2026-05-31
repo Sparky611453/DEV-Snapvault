@@ -408,7 +408,7 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                 scheduleSystemAlarm(savedReceipt)
 
                 onComplete(true)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 Log.e("ReceiptViewModel", "Failed to scan receipt", e)
                 Toast.makeText(getApplication(), "Scanning error: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
                 onComplete(false)

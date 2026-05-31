@@ -1430,7 +1430,7 @@ fun drawSimulatorReceiptBitmap(context: Context, template: MockReceiptTemplate):
  */
 fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
     return try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        val original = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val source = android.graphics.ImageDecoder.createSource(context.contentResolver, uri)
             android.graphics.ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
                 decoder.isMutableRequired = true
@@ -1439,7 +1439,16 @@ fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
             @Suppress("DEPRECATION")
             android.provider.MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
         }
-    } catch (e: Exception) {
+        val maxDim = 1200f
+        val scale = Math.min(maxDim / original.width, maxDim / original.height)
+        if (scale < 1f) {
+            val resized = Bitmap.createScaledBitmap(original, (original.width * scale).toInt(), (original.height * scale).toInt(), true)
+            if (resized != original) original.recycle()
+            resized
+        } else {
+            original
+        }
+    } catch (e: Throwable) {
         e.printStackTrace()
         null
     }
