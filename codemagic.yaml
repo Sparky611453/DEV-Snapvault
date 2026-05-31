@@ -1,14 +1,12 @@
 workflows:
-  flutter-android:
+  android-gradle:
     name: VocaMind AI Android MVP
     max_build_duration: 30
     instance_type: mac_mini_m1
-    environment:
-      flutter: stable
     scripts:
-      - name: Get Flutter packages
-        script: flutter pub get
       - name: Build Android APK
-        script: flutter build apk --release
+        script: |
+          gradle assembleDebug
     artifacts:
-      - build/app/outputs/apk/release/*.apk
+      - app/build/outputs/apk/debug/*.apk
+
