@@ -2,7 +2,6 @@ package com.example.data
 
 import android.graphics.Bitmap
 import android.util.Base64
-import android.util.Log
 import com.example.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -15,10 +14,68 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.TimeUnit
 
+class GeminiException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
 object GeminiScanner {
-    private const val TAG = "GeminiScanner"
     private const val MODEL_NAME = "gemini-3.5-flash"
     private const val API_URL = "https://generativelanguage.googleapis.com/v1beta/models/$MODEL_NAME:generateContent"
+
+    /**
+     * Builds the request target without ever logging credentials or payloads.
+     *
+     * Production builds must set GEMINI_PROXY_URL to an HTTPS backend endpoint that
+     * owns the Gemini credential and returns the Gemini generateContent response.
+     * Direct GEMINI_API_KEY use is intentionally debug-only because a key embedded
+     * in an APK can be extracted.
+     */
+    private fun requestBuilder(): Request.Builder {
+        val proxyUrl = BuildConfig.GEMINI_PROXY_URL.trim()
+        if (proxyUrl.isNotEmpty()) {
+            require(proxyUrl.startsWith("https://")) { "GEMINI_PROXY_URL must use HTTPS." }
+            return Request.Builder().url(proxyUrl)
+        }
+        if (!BuildConfig.DEBUG) {
+            throw GeminiException(
+                "AI service is not configured for this release. A backend proxy is required."
+            )
+        }
+        val apiKey = BuildConfig.GEMINI_API_KEY.trim()
+        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
+            throw GeminiException("Gemini is not configured. Set GEMINI_PROXY_URL or a debug GEMINI_API_KEY.")
+        }
+        return Request.Builder().url(API_URL).header("x-goog-api-key", apiKey)
+    }
+
+    private fun executeForJson(requestJson: JSONObject): String {
+        val requestBody = requestJson.toString()
+            .toRequestBody("application/json; charset=utf-8".toMediaType())
+        val request = requestBuilder().post(requestBody).build()
+        try {
+            client.newCall(request).execute().use { response ->
+                val bodyString = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    // Do not log the response body: it may contain user/model content.
+                    throw GeminiException("AI service request failed (HTTP ${response.code}). Please retry.")
+                }
+                val candidates = JSONObject(bodyString).optJSONArray("candidates")
+                val text = candidates
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.optJSONObject(0)
+                    ?.optString("text")
+                    .orEmpty()
+                if (text.isBlank()) throw GeminiException("AI service returned an empty response.")
+                return AiResponseValidation.cleanJsonResponse(text)
+            }
+        } catch (e: GeminiException) {
+            throw e
+        } catch (e: IllegalArgumentException) {
+            throw GeminiException(e.message ?: "AI response could not be validated.", e)
+        } catch (e: Exception) {
+            throw GeminiException("Could not reach the AI service. Check the connection and retry.", e)
+        }
+    }
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(60, TimeUnit.SECONDS)
@@ -40,11 +97,7 @@ object GeminiScanner {
      * Scans an image Base64 payload and parses receipt details using raw Gemini REST API.
      */
     suspend fun scanReceipt(imageBase64: String): String = withContext(Dispatchers.IO) {
-        val apiKey = BuildConfig.GEMINI_API_KEY
-        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
-            Log.e(TAG, "Gemini API key is not configured inside .env / Secrets")
-            return@withContext createMockFallbackResponse("No API key configured inside Secrets.")
-        }
+        require(imageBase64.isNotBlank()) { "No receipt image was provided." }
 
         val prompt = """
             You are a specialized receipt scanner engine. Analyze the attached payment screenshot or scanned physical receipt.
@@ -61,9 +114,7 @@ object GeminiScanner {
             }
         """.trimIndent()
 
-        // Build request body manually using JSONObject for maximum reliability
-        try {
-            val requestJson = JSONObject()
+        val requestJson = JSONObject()
             
             // contents array
             val contentsArray = JSONArray()
@@ -90,81 +141,14 @@ object GeminiScanner {
             generationConfig.put("responseMimeType", "application/json")
             requestJson.put("generationConfig", generationConfig)
 
-            val mediaType = "application/json; charset=utf-8".toMediaType()
-            val requestBody = requestJson.toString().toRequestBody(mediaType)
-
-            val request = Request.Builder()
-                .url("$API_URL?key=$apiKey")
-                .post(requestBody)
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                val bodyString = response.body?.string() ?: ""
-                Log.d(TAG, "Gemini API Response: $bodyString")
-
-                if (!response.isSuccessful) {
-                    Log.e(TAG, "API call failed with code ${response.code}: $bodyString")
-                    return@withContext createMockFallbackResponse("API HTTP error ${response.code}")
-                }
-
-                // Extract textual response
-                val mainJson = JSONObject(bodyString)
-                val candidates = mainJson.optJSONArray("candidates")
-                if (candidates != null && candidates.length() > 0) {
-                    val content = candidates.getJSONObject(0).optJSONObject("content")
-                    val parts = content?.optJSONArray("parts")
-                    if (parts != null && parts.length() > 0) {
-                        val textResult = parts.getJSONObject(0).optString("text", "")
-                        return@withContext cleanJsonResponse(textResult)
-                    }
-                }
-                return@withContext createMockFallbackResponse("Invalid API response format")
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Exception during receipt scanning: ${e.message}", e)
-            return@withContext createMockFallbackResponse(e.localizedMessage ?: "Scanning failed")
-        }
-    }
-
-    /**
-     * Cleans Gemini text, stripping potential triple-backticks if returning markdown format.
-     */
-    private fun cleanJsonResponse(rawText: String): String {
-        var text = rawText.trim()
-        if (text.startsWith("```json")) {
-            text = text.substringAfter("```json")
-        } else if (text.startsWith("```")) {
-            text = text.substringAfter("```")
-        }
-        if (text.endsWith("```")) {
-            text = text.substringBeforeLast("```")
-        }
-        return text.trim()
-    }
-
-    /**
-     * Helper to return a cleanly formatted fallback mock when API Key fails.
-     */
-    private fun createMockFallbackResponse(errorMessage: String): String {
-        val root = JSONObject()
-        root.put("merchant_name", "Mock Demo Bank / Google")
-        root.put("amount", "$9.99 USD")
-        root.put("purchase_date", "2026-05-29")
-        root.put("category", "Digital Subscription")
-        root.put("expiry_or_renewal_date", "2026-06-29")
-        root.put("metadata", "Transaction ID: TXN_DEMO_99881. Ex: $errorMessage")
-        return root.toString()
+        executeForJson(requestJson)
     }
 
     /**
      * Parses a voice transcript or text user command to output scheduled AI reminder metadata.
      */
     suspend fun parseSmartReminder(transcript: String, userTimezone: String, currentDeviceTime: String): String = withContext(Dispatchers.IO) {
-        val apiKey = BuildConfig.GEMINI_API_KEY
-        if (apiKey.isEmpty() || apiKey == "MY_GEMINI_API_KEY") {
-            Log.e(TAG, "Gemini API key is not configured inside .env or Secrets Panel")
-            return@withContext createMockReminderFallback(transcript, currentDeviceTime)
-        }
+        require(transcript.isNotBlank()) { "Reminder text was empty." }
 
         val prompt = """
             You are a smart AI scheduling assistant for "VocaMind AI". Your task is to process the user's voice transcript or text input regarding reminders, events, global broadcasts, or subscriptions.
@@ -195,8 +179,7 @@ object GeminiScanner {
             }
         """.trimIndent()
 
-        try {
-            val requestJson = JSONObject()
+        val requestJson = JSONObject()
             val contentsArray = JSONArray()
             val contentObj = JSONObject()
             val partsArray = JSONArray()
@@ -212,69 +195,7 @@ object GeminiScanner {
             generationConfig.put("responseMimeType", "application/json")
             requestJson.put("generationConfig", generationConfig)
 
-            val mediaType = "application/json; charset=utf-8".toMediaType()
-            val requestBody = requestJson.toString().toRequestBody(mediaType)
-
-            val request = Request.Builder()
-                .url("$API_URL?key=$apiKey")
-                .post(requestBody)
-                .build()
-
-            client.newCall(request).execute().use { response ->
-                val bodyString = response.body?.string() ?: ""
-                Log.d(TAG, "Gemini API Smart Reminder Response: $bodyString")
-
-                if (!response.isSuccessful) {
-                    Log.e(TAG, "API call failed with code ${response.code}: $bodyString")
-                    return@withContext createMockReminderFallback(transcript, currentDeviceTime)
-                }
-
-                val mainJson = JSONObject(bodyString)
-                val candidates = mainJson.optJSONArray("candidates")
-                if (candidates != null && candidates.length() > 0) {
-                    val content = candidates.getJSONObject(0).optJSONObject("content")
-                    val parts = content?.optJSONArray("parts")
-                    if (parts != null && parts.length() > 0) {
-                        val textResult = parts.getJSONObject(0).optString("text", "")
-                        return@withContext cleanJsonResponse(textResult)
-                    }
-                }
-                return@withContext createMockReminderFallback(transcript, currentDeviceTime)
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Exception during smart reminder parsing: ${e.message}", e)
-            return@withContext createMockReminderFallback(transcript, currentDeviceTime)
-        }
+        executeForJson(requestJson)
     }
 
-    private fun createMockReminderFallback(transcript: String, currentDeviceTime: String): String {
-        val root = JSONObject()
-        val lower = transcript.lowercase()
-        val cazeTvUrl = "https://www.youtube.com/@CazeTV"
-        
-        if (lower.contains("caze") || lower.contains("fifa") || lower.contains("world cup")) {
-            root.put("reminder_title", "FIFA World Cup 2026: Match Streaming")
-            root.put("event_description", "Live event broadcast on CazéTV channel backed by Cristiano Ronaldo.")
-            root.put("target_local_time", currentDeviceTime) // Demo instantly!
-            root.put("action_type", "DeepLink")
-            root.put("deep_link_url", cazeTvUrl)
-            
-            val payload = JSONObject()
-            payload.put("body", "CR7 streams are LIVE! Turn on CazéTV now to watch FIFA World Cup matches on YouTube.")
-            payload.put("button_label", "Watch Live on YouTube")
-            root.put("notification_payload", payload)
-        } else {
-            root.put("reminder_title", "Smart Reminder Activity")
-            root.put("event_description", "Automatic extracted alert from text: '$transcript'")
-            root.put("target_local_time", currentDeviceTime)
-            root.put("action_type", "SimpleAlert")
-            root.put("deep_link_url", "https://www.google.com")
-            
-            val payload = JSONObject()
-            payload.put("body", "Smart reminder details trigger event: $transcript")
-            payload.put("button_label", "Open Browser Link")
-            root.put("notification_payload", payload)
-        }
-        return root.toString()
-    }
 }

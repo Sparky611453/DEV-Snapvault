@@ -1,12 +1,11 @@
 package com.example.receiver
 
-import android.app.AlarmManager
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import com.example.utils.AlarmScheduler
 
 class NotificationActionReceiver : BroadcastReceiver() {
     companion object {
@@ -28,32 +27,22 @@ class NotificationActionReceiver : BroadcastReceiver() {
                 Toast.makeText(context, "🧾 '$merchantName' transaction updated & marked as paid!", Toast.LENGTH_LONG).show()
             }
             ACTION_SNOOZE -> {
-                // Re-program the alarm in AlarmManager for + 10 seconds (for fast prototype demonstration)
-                val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-                val snoozeTime = System.currentTimeMillis() + 10_000 // 10 seconds demo snooze
-
+                val snoozeTime = System.currentTimeMillis() + 60 * 60 * 1000L
                 val alarmIntent = Intent(context, AlarmReceiver::class.java).apply {
                     putExtra(AlarmReceiver.EXTRA_RECEIPT_ID, receiptId)
                     putExtra(AlarmReceiver.EXTRA_MERCHANT_NAME, "$merchantName [Snoozed]")
                     putExtra(AlarmReceiver.EXTRA_AMOUNT, amount)
                 }
-
-                val pendingIntent = PendingIntent.getBroadcast(
+                val pendingIntent = android.app.PendingIntent.getBroadcast(
                     context,
                     receiptId,
                     alarmIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_IMMUTABLE
                 )
-
-                try {
-                    alarmManager.setExactAndAllowWhileIdle(
-                        AlarmManager.RTC_WAKEUP,
-                        snoozeTime,
-                        pendingIntent
-                    )
-                    Toast.makeText(context, "Snoozed alert for '$merchantName' by 10s for demo!", Toast.LENGTH_SHORT).show()
-                } catch (e: SecurityException) {
-                    Toast.makeText(context, "Permission error rescheduling exact alarm", Toast.LENGTH_SHORT).show()
+                if (AlarmScheduler.schedule(context, snoozeTime, pendingIntent)) {
+                    Toast.makeText(context, "Snoozed alert for '$merchantName' by 1 hour.", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "Could not reschedule this alert.", Toast.LENGTH_SHORT).show()
                 }
             }
         }

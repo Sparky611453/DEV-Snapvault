@@ -1,10 +1,7 @@
 package com.example.ui
 
-import android.app.AlarmManager
 import android.app.Application
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
 import android.graphics.Bitmap
 import android.util.Log
 import android.widget.Toast
@@ -12,7 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.*
 import com.example.data.GeminiScanner.toBase64
-import com.example.receiver.AlarmReceiver
+import com.example.BuildConfig
+import com.example.utils.AlarmScheduler
 import com.example.utils.ExportHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,7 +40,7 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
     private val _isShowingAd = MutableStateFlow(false)
     val isShowingAd: StateFlow<Boolean> = _isShowingAd.asStateFlow()
 
-    private val _isPremium = MutableStateFlow(prefs.isPremiumUser)
+    private val _isPremium = MutableStateFlow(BuildConfig.DEBUG && prefs.isPremiumUser)
     val isPremium: StateFlow<Boolean> = _isPremium.asStateFlow()
 
     private val _lastAdWatched = MutableStateFlow(prefs.lastAdWatchedDate)
@@ -86,8 +84,8 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                     )
                 )
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (_: Exception) {
+            // Corrupt local reminder JSON should not crash startup or leak contents to logs.
         }
         _aiReminders.value = list.sortedByDescending { it.createdAt }
     }
@@ -129,15 +127,18 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                 val jsonString = GeminiScanner.parseSmartReminder(transcript, timezone, currentLocalTime)
                 val json = JSONObject(jsonString)
                 
-                val title = json.optString("reminder_title", "AI Smart Reminder")
-                val description = json.optString("event_description", "No description parsed")
-                val targetLocalTime = json.optString("target_local_time", currentLocalTime)
-                val actionType = json.optString("action_type", "DeepLink")
-                val deepLinkUrl = json.optString("deep_link_url", "https://www.youtube.com/@CazeTV")
-                
+                val title = json.optString("reminder_title").trim()
+                val description = json.optString("event_description").trim()
+                val targetLocalTime = json.optString("target_local_time").trim()
+                val actionType = json.optString("action_type", "SimpleAlert").trim()
+                val deepLinkUrl = json.optString("deep_link_url").trim()
+                AiResponseValidation.validateReminder(title, targetLocalTime, actionType, deepLinkUrl)
+
                 val notificationPayload = json.optJSONObject("notification_payload")
-                val body = notificationPayload?.optString("body", "Stream reminder trigger!") ?: "Stream reminder trigger!"
-                val buttonLabel = notificationPayload?.optString("button_label", "Watch Live") ?: "Watch Live"
+                val body = notificationPayload?.optString("body")?.trim().orEmpty()
+                    .ifBlank { description.ifBlank { title } }
+                val buttonLabel = notificationPayload?.optString("button_label")?.trim().orEmpty()
+                    .ifBlank { "Open" }
                 
                 val reminder = AIReminder(
                     id = UUID.randomUUID().toString().take(8),
@@ -154,13 +155,14 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                 updatedList.add(reminder)
                 saveAIRemindersList(updatedList)
 
-                // Schedule alarm!
-                scheduleAIReminderAlarm(reminder)
-
+                if (!scheduleAIReminderAlarm(reminder)) {
+                    saveAIRemindersList(_aiReminders.value.filterNot { it.id == reminder.id })
+                    throw IllegalStateException("Reminder time could not be scheduled.")
+                }
                 onComplete(true)
             } catch (e: Exception) {
-                Log.e("ReceiptViewModel", "Failed to parse smart reminder", e)
-                Toast.makeText(context, "Failed to analyze voice command: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+                Log.e("ReceiptViewModel", "Failed to parse smart reminder")
+                Toast.makeText(context, e.localizedMessage ?: "Failed to analyze voice command.", Toast.LENGTH_LONG).show()
                 onComplete(false)
             } finally {
                 _isAnalyzingReminder.value = false
@@ -185,15 +187,18 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                 val jsonString = GeminiScanner.parseSmartReminder(transcript, timezone, currentLocalTime)
                 val json = JSONObject(jsonString)
                 
-                val title = json.optString("reminder_title", "AI Smart Reminder")
-                val description = json.optString("event_description", "No description parsed")
-                val targetLocalTime = json.optString("target_local_time", currentLocalTime)
-                val actionType = json.optString("action_type", "DeepLink")
-                val deepLinkUrl = json.optString("deep_link_url", "https://www.youtube.com/@CazeTV")
-                
+                val title = json.optString("reminder_title").trim()
+                val description = json.optString("event_description").trim()
+                val targetLocalTime = json.optString("target_local_time").trim()
+                val actionType = json.optString("action_type", "SimpleAlert").trim()
+                val deepLinkUrl = json.optString("deep_link_url").trim()
+                AiResponseValidation.validateReminder(title, targetLocalTime, actionType, deepLinkUrl)
+
                 val notificationPayload = json.optJSONObject("notification_payload")
-                val body = notificationPayload?.optString("body", "Stream reminder trigger!") ?: "Stream reminder trigger!"
-                val buttonLabel = notificationPayload?.optString("button_label", "Watch Live") ?: "Watch Live"
+                val body = notificationPayload?.optString("body")?.trim().orEmpty()
+                    .ifBlank { description.ifBlank { title } }
+                val buttonLabel = notificationPayload?.optString("button_label")?.trim().orEmpty()
+                    .ifBlank { "Open" }
                 
                 val reminder = AIReminder(
                     id = UUID.randomUUID().toString().take(8),
@@ -207,7 +212,7 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                 )
                 onResult(reminder)
             } catch (e: Exception) {
-                Log.e("ReceiptViewModel", "Failed to parse smart reminder intent", e)
+                Log.e("ReceiptViewModel", "Failed to parse smart reminder intent")
                 onResult(null)
             } finally {
                 _isAnalyzingReminder.value = false
@@ -217,80 +222,44 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
 
     fun commitAndScheduleAIReminder(reminder: AIReminder) {
         val context = getApplication<Application>()
+        try {
+            AiResponseValidation.validateReminder(
+                reminder.title,
+                reminder.targetLocalTime,
+                reminder.actionType,
+                reminder.deepLinkUrl
+            )
+        } catch (e: IllegalArgumentException) {
+            Toast.makeText(context, e.message ?: "Invalid reminder.", Toast.LENGTH_LONG).show()
+            return
+        }
         val updatedList = _aiReminders.value.toMutableList()
         updatedList.add(reminder)
         saveAIRemindersList(updatedList)
-        scheduleAIReminderAlarm(reminder)
-        Toast.makeText(context, "Successfully Scheduled: ${reminder.title}", Toast.LENGTH_SHORT).show()
+        if (scheduleAIReminderAlarm(reminder)) {
+            Toast.makeText(context, "Successfully Scheduled: ${reminder.title}", Toast.LENGTH_SHORT).show()
+        } else {
+            saveAIRemindersList(_aiReminders.value.filterNot { it.id == reminder.id })
+            Toast.makeText(context, "Reminder could not be scheduled.", Toast.LENGTH_LONG).show()
+        }
     }
 
-    fun scheduleAIReminderAlarm(reminder: AIReminder, immediately: Boolean = false) {
+    fun scheduleAIReminderAlarm(reminder: AIReminder, immediately: Boolean = false): Boolean {
         val context = getApplication<Application>()
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-
-        val intent = Intent(context, AlarmReceiver::class.java).apply {
-            putExtra("is_ai_reminder", true)
-            putExtra("ai_id", reminder.id)
-            putExtra("ai_title", reminder.title)
-            putExtra("ai_body", reminder.body)
-            putExtra("ai_action_type", reminder.actionType)
-            putExtra("ai_url", reminder.deepLinkUrl)
-            putExtra("ai_button_label", reminder.buttonLabel)
-        }
-
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            reminder.id.hashCode(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        var triggerTime: Long = 0
+        if (immediately && !BuildConfig.DEBUG) return false
         if (immediately) {
-            triggerTime = System.currentTimeMillis() + 5_000 // 5 seconds demo
-        } else {
-            val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-            try {
-                val parsedDate = format.parse(reminder.targetLocalTime)
-                if (parsedDate != null) {
-                    triggerTime = parsedDate.time
-                    // If calculated alarm is in the past, trigger in 5 seconds
-                    if (triggerTime <= System.currentTimeMillis()) {
-                        triggerTime = System.currentTimeMillis() + 5_000
-                        Log.d("ReceiptViewModel", "Past target scheduled +5s for demo.")
-                    }
-                } else {
-                    triggerTime = System.currentTimeMillis() + 5_000
-                }
-            } catch (e: Exception) {
-                triggerTime = System.currentTimeMillis() + 5_000
-            }
-        }
-
-        try {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerTime,
-                pendingIntent
+            val testReminder = reminder.copy(
+                targetLocalTime = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+                    .format(Date(System.currentTimeMillis() + 5_000))
             )
-            Log.d("ReceiptViewModel", "AI reminder registered for ${reminder.id} on timestamp $triggerTime")
-        } catch (e: SecurityException) {
-            Log.e("ReceiptViewModel", "Exact alarm security exception", e)
+            return AlarmScheduler.scheduleAiReminder(context, testReminder)
         }
+        return AlarmScheduler.scheduleAiReminder(context, reminder)
     }
 
     fun deleteAIReminder(reminder: AIReminder) {
         val context = getApplication<Application>()
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, AlarmReceiver::class.java)
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            reminder.id.hashCode(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        alarmManager.cancel(pendingIntent)
-
+        AlarmScheduler.cancelAiReminder(context, reminder)
         val updated = _aiReminders.value.filter { it.id != reminder.id }
         saveAIRemindersList(updated)
         Toast.makeText(context, "Removed AI Reminder and canceled associated scheduling alerts.", Toast.LENGTH_SHORT).show()
@@ -314,6 +283,10 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
      * Checks if current user has scanned view permissions.
      */
     fun hasScannerAccess(): Boolean {
+        // Simulated premium/ad access is a debug-only prototype. Release access must
+        // come from verified Play Billing / a real rewarded-ad SDK, neither of which
+        // is implemented yet, so release builds cannot freely unlock themselves.
+        if (!BuildConfig.DEBUG) return false
         if (_isPremium.value) return true
         val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         return _lastAdWatched.value == todayStr
@@ -323,6 +296,14 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
      * Set Premium user status lifetime activation.
      */
     fun activateLifetimePremium() {
+        if (!BuildConfig.DEBUG) {
+            Toast.makeText(
+                getApplication(),
+                "Premium purchase is not available in this build yet.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         prefs.isPremiumUser = true
         _isPremium.value = true
         Toast.makeText(getApplication(), "✨ Lifetime Premium Activated successfully! Unlimited scans unlocked.", Toast.LENGTH_LONG).show()
@@ -332,6 +313,7 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
      * Clears Premium user status for testing monetization mechanics.
      */
     fun debugResetPremium() {
+        if (!BuildConfig.DEBUG) return
         prefs.isPremiumUser = false
         prefs.revokeAdWatched()
         _isPremium.value = false
@@ -343,11 +325,23 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
      * Simulates playing a full AdMob Rewarded Video Ad (with counting down layout).
      */
     fun triggerRewardedAd(onCompleted: () -> Unit) {
+        if (!BuildConfig.DEBUG) {
+            Toast.makeText(
+                getApplication(),
+                "Rewarded ads are not available in this build yet.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
         _isShowingAd.value = true
         // ViewModel launches a timer inside Compose, but we update status upon completion
     }
 
     fun completeRewardedAd() {
+        if (!BuildConfig.DEBUG) {
+            _isShowingAd.value = false
+            return
+        }
         prefs.recordAdWatchedToday()
         _lastAdWatched.value = prefs.lastAdWatchedDate
         _isShowingAd.value = false
@@ -383,12 +377,19 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
                 
                 // Parse extracted json strictly
                 val json = JSONObject(jsonString)
-                val merchantName = json.optString("merchant_name", "Unknown Merchant")
-                val amount = json.optString("amount", "$0.00")
-                val purchaseDate = json.optString("purchase_date", SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()))
-                val category = json.optString("category", "Proof of Payment")
-                val expiryDate = json.optString("expiry_or_renewal_date", purchaseDate)
-                val metadata = json.optString("metadata", "")
+                val merchantName = json.optString("merchant_name").trim()
+                val amount = json.optString("amount").trim()
+                val purchaseDate = json.optString("purchase_date").trim()
+                val category = json.optString("category").trim()
+                val expiryDate = json.optString("expiry_or_renewal_date").trim()
+                val metadata = json.optString("metadata").trim()
+                AiResponseValidation.validateReceipt(
+                    merchantName,
+                    amount,
+                    purchaseDate,
+                    category,
+                    expiryDate
+                )
 
                 val receipt = Receipt(
                     merchantName = merchantName,
@@ -409,8 +410,8 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
 
                 onComplete(true)
             } catch (e: Throwable) {
-                Log.e("ReceiptViewModel", "Failed to scan receipt", e)
-                Toast.makeText(getApplication(), "Scanning error: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+                Log.e("ReceiptViewModel", "Failed to scan receipt")
+                Toast.makeText(getApplication(), e.localizedMessage ?: "Scanning failed. Please retry.", Toast.LENGTH_LONG).show()
                 onComplete(false)
             } finally {
                 _isScanning.value = false
@@ -433,77 +434,13 @@ class ReceiptViewModel(application: Application) : AndroidViewModel(application)
     }
 
     /**
-     * Schedules native exact offline notification system alarm 2 days prior to expiry.
-     * Uses automatic 5-seconds demo window trigger if expiration has already occurred or is too close.
+     * Schedules a receipt reminder two days before expiry (or on expiry morning if
+     * that point has passed). Past/invalid dates are not converted into demo alerts.
      */
-    fun scheduleSystemAlarm(receipt: Receipt) {
-        val context = getApplication<Application>()
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    fun scheduleSystemAlarm(receipt: Receipt): Boolean =
+        AlarmScheduler.scheduleReceipt(getApplication(), receipt)
 
-        val intent = Intent(context, AlarmReceiver::class.java).apply {
-            putExtra(AlarmReceiver.EXTRA_RECEIPT_ID, receipt.id)
-            putExtra(AlarmReceiver.EXTRA_MERCHANT_NAME, receipt.merchantName)
-            putExtra(AlarmReceiver.EXTRA_AMOUNT, receipt.amount)
-        }
-
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            receipt.id,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val format = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-        var triggerTime: Long = 0
-
-        try {
-            val expiryDate = format.parse(receipt.expiryOrRenewalDate)
-            if (expiryDate != null) {
-                val calendar = Calendar.getInstance().apply {
-                    time = expiryDate
-                    add(Calendar.DAY_OF_YEAR, -2) // 2 days prior
-                }
-                
-                triggerTime = calendar.timeInMillis
-                
-                // Demo Logic: If calculated alarm date is in the past, default to a 5-sec demo trigger delay
-                // so the developer can see/evaluate system alerts instantly in the notifications drawer panel!
-                if (triggerTime <= System.currentTimeMillis()) {
-                    triggerTime = System.currentTimeMillis() + 5_000 // 5 seconds from now
-                    Log.d("ReceiptViewModel", "Scheduled reminder instantly (+5s) for ${receipt.merchantName} since calculated alarm date was overdue.")
-                }
-            } else {
-                triggerTime = System.currentTimeMillis() + 5_000
-            }
-        } catch (e: Exception) {
-            triggerTime = System.currentTimeMillis() + 5_000
-        }
-
-        try {
-            alarmManager.setExactAndAllowWhileIdle(
-                AlarmManager.RTC_WAKEUP,
-                triggerTime,
-                pendingIntent
-            )
-            Log.d("ReceiptViewModel", "System alert registered for receipt ${receipt.id} on timestamp $triggerTime")
-        } catch (e: SecurityException) {
-            Log.e("ReceiptViewModel", "SecurityException scheduling exact alarm", e)
-        }
-    }
-
-    /**
-     * Cancels an existing alarm from alarm manager workspace.
-     */
     private fun cancelSystemAlarm(receipt: Receipt) {
-        val context = getApplication<Application>()
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, AlarmReceiver::class.java)
-        val pendingIntent = PendingIntent.getBroadcast(
-            context,
-            receipt.id,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        alarmManager.cancel(pendingIntent)
+        AlarmScheduler.cancelReceipt(getApplication(), receipt)
     }
 }
