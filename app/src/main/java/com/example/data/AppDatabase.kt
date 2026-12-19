@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [Receipt::class], version = 1, exportSchema = false)
+@Database(entities = [Receipt::class], version = 1, exportSchema = true)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun receiptDao(): ReceiptDao
 
@@ -20,7 +20,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "snapvault_db"
                 )
-                .fallbackToDestructiveMigration()
+                // No destructive fallback: future schema changes must ship an explicit Migration.
                 .build()
                 INSTANCE = instance
                 instance

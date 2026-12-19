@@ -57,12 +57,12 @@ object ExportHelper {
             val exportIntent = Intent.createChooser(shareIntent, "Export excel sheet via:")
             exportIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(exportIntent)
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (_: Exception) {
+            // Export is user-initiated; avoid logging receipt contents or paths.
         }
     }
 
-    private fun escapeCsv(value: String): String {
+    internal fun escapeCsv(value: String): String {
         var clean = value.replace("\n", " ").replace("\r", " ")
         if (clean.contains(",") || clean.contains("\"")) {
             clean = clean.replace("\"", "\"\"")

@@ -8,6 +8,9 @@ interface ReceiptDao {
     @Query("SELECT * FROM receipts ORDER BY purchaseDate DESC")
     fun getAllReceipts(): Flow<List<Receipt>>
 
+    @Query("SELECT * FROM receipts ORDER BY purchaseDate DESC")
+    suspend fun getAllReceiptsOnce(): List<Receipt>
+
     @Query("SELECT * FROM receipts WHERE merchantName LIKE :query OR metadata LIKE :query OR category LIKE :query ORDER BY purchaseDate DESC")
     fun searchReceipts(query: String): Flow<List<Receipt>>
 

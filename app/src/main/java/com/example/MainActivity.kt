@@ -210,7 +210,7 @@ fun SnapVaultApp(viewModel: ReceiptViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        IconButton(
+                        if (BuildConfig.DEBUG) IconButton(
                             onClick = { viewModel.debugResetPremium() },
                             modifier = Modifier.size(32.dp)
                         ) {
@@ -433,7 +433,7 @@ fun SnapVaultApp(viewModel: ReceiptViewModel) {
                                         ReceiptItemCard(
                                             receipt = receipt,
                                             onDelete = { viewModel.deleteReceipt(receipt) },
-                                            onTriggerAlarmTest = { viewModel.scheduleSystemAlarm(receipt); Toast.makeText(context, "Registered Notification Alarm! Wait 5 seconds.", Toast.LENGTH_SHORT).show() }
+                                            onTriggerAlarmTest = { val scheduled = viewModel.scheduleSystemAlarm(receipt); Toast.makeText(context, if (scheduled) "Receipt reminder scheduled." else "No future reminder date to schedule.", Toast.LENGTH_SHORT).show() }
                                         )
                                     }
                                     item {
@@ -1448,8 +1448,7 @@ fun loadBitmapFromUri(context: Context, uri: Uri): Bitmap? {
         } else {
             original
         }
-    } catch (e: Throwable) {
-        e.printStackTrace()
+    } catch (_: Throwable) {
         null
     }
 }
@@ -1781,10 +1780,10 @@ fun AIRemindersScreen(viewModel: ReceiptViewModel) {
                             }
 
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                IconButton(
-                                    onClick = { 
+                                if (BuildConfig.DEBUG) IconButton(
+                                    onClick = {
                                         viewModel.scheduleAIReminderAlarm(reminder, immediately = true)
-                                        Toast.makeText(context, "Alarm reallocated! Triggering push notification in 5 seconds.", Toast.LENGTH_LONG).show()
+                                        Toast.makeText(context, "Debug test alarm in 5 seconds.", Toast.LENGTH_LONG).show()
                                     },
                                     modifier = Modifier.size(28.dp)
                                 ) {
